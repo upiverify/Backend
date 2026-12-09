@@ -19,7 +19,7 @@ const IMB_TIMEOUT_MS = 25000;
 
 // -------------------- IMB-ONLY STATIC IP PROXY (TEMP HARDCODED) --------------------
 const IMB_PROXY_HOST = "198.23.243.226";
-const IMB_PROXY_PORT = "6370";
+const IMB_PROXY_PORT = "6361";
 const IMB_PROXY_USER = "iuavcgrq";
 const IMB_PROXY_PASS = "e5lylddb3b3p";
 const IMB_PROXY_URL = (
