@@ -1,8 +1,8 @@
 require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
-const { initializeApp, cert, getApps } = require("firebase-admin/app");
-const { getFirestore } = require("firebase-admin/firestore");
+const admin = require("firebase-admin");
+const { ProxyAgent, fetch: undiciFetch } = require("undici");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -15,15 +15,78 @@ const IMB_CLIENT_SECRET = (process.env.IMB_CLIENT_SECRET || "").trim();
 const IMB_MERCHANT_CODE = (process.env.IMB_MERCHANT_CODE || "").trim();
 const IMB_TIMEOUT_MS = 25000;
 
+// -------------------- IMB-ONLY STATIC IP PROXY (TEMP HARDCODED) --------------------
+const IMB_PROXY_HOST = "198.23.243.226";
+const IMB_PROXY_PORT = "6370";
+const IMB_PROXY_USER = "iuavcgrq";
+const IMB_PROXY_PASS = "e5lylddb3b3p";
+const IMB_PROXY_URL = (
+  process.env.IMB_PROXY_URL ||
+  `http://${IMB_PROXY_USER}:${IMB_PROXY_PASS}@${IMB_PROXY_HOST}:${IMB_PROXY_PORT}`
+).trim();
+const IMB_PROXY_TIMEOUT_MS = 35000; // Extra headroom for proxy handshake + bank switch
+const IMB_PROXY_MAX_RETRIES = 1; // Retry once ONLY on proxy transport error before IMB responds
+
+const imbProxyStats = {
+  enabled: false,
+  host: `${IMB_PROXY_HOST}:${IMB_PROXY_PORT}`,
+  exitIp: IMB_PROXY_HOST,
+  totalCalls: 0,
+  succeeded: 0,
+  failed: 0,
+  retries: 0,
+  lastLatencyMs: null,
+  lastCallAt: null,
+  lastError: null,
+};
+
+let imbProxyAgent = null;
+if (IMB_PROXY_URL) {
+  try {
+    const parsedProxy = new URL(IMB_PROXY_URL);
+    imbProxyStats.host = `${parsedProxy.hostname}:${parsedProxy.port || "80"}`;
+    imbProxyStats.exitIp = parsedProxy.hostname;
+    imbProxyAgent = new ProxyAgent({
+      uri: IMB_PROXY_URL,
+      connect: {
+        timeout: 15000,
+      },
+      headersTimeout: IMB_PROXY_TIMEOUT_MS,
+      bodyTimeout: IMB_PROXY_TIMEOUT_MS,
+    });
+    imbProxyStats.enabled = true;
+    console.log(`[Proxy] IMB-only static IP routing active (${imbProxyStats.exitIp})`);
+  } catch (err) {
+    imbProxyStats.enabled = false;
+    imbProxyStats.lastError = err.message;
+    console.error("[Proxy] Failed to initialize IMB ProxyAgent:", err.message);
+  }
+}
+
+function isTransientProxyTransportError(err) {
+  if (!err || err.name === "AbortError") return false;
+  const code = err.code || err.cause?.code || "";
+  const msg = String(err.message || "").toLowerCase();
+  return (
+    [
+      "ECONNRESET",
+      "ECONNREFUSED",
+      "ETIMEDOUT",
+      "EPIPE",
+      "UND_ERR_CONNECT_TIMEOUT",
+      "UND_ERR_SOCKET",
+    ].includes(code) ||
+    msg.includes("socket") ||
+    msg.includes("proxy") ||
+    msg.includes("fetch failed")
+  );
+}
+
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
-const GEMINI_KEYS = Array.from(
-  new Set(
-    (process.env.GEMINI_API_KEYS || "")
-      .split(/[\r\n,\s]+/)
-      .map((k) => k.trim())
-      .filter((k) => k.length >= 20 && /^[A-Za-z0-9._-]+$/.test(k) && !k.startsWith("http"))
-  )
-);
+const GEMINI_KEYS = (process.env.GEMINI_API_KEYS || "")
+  .split(",")
+  .map((k) => k.trim())
+  .filter(Boolean);
 
 const APP_SECRET = (process.env.APP_SECRET || "").trim();
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "*")
@@ -77,7 +140,7 @@ function decodeKey(safeKey) {
 }
 
 function initFirebase() {
-  const rawCred = (process.env.FIREBASE_CREDENTIAL || "").trim();
+  const rawCred = process.env.FIREBASE_CREDENTIAL;
   if (!rawCred) {
     console.warn("[Firebase] FIREBASE_CREDENTIAL not set. Running in RAM-only cache mode.");
     return;
@@ -89,13 +152,13 @@ function initFirebase() {
       serviceAccount.private_key = serviceAccount.private_key.replace(/\\n/g, "\n");
     }
 
-    if (!getApps().length) {
-      initializeApp({
-        credential: cert(serviceAccount),
+    if (!admin.apps.length) {
+      admin.initializeApp({
+        credential: admin.credential.cert(serviceAccount),
       });
     }
 
-    db = getFirestore();
+    db = admin.firestore();
     cacheDocRef = db.collection(FIRESTORE_COLLECTION).doc(FIRESTORE_DOC_ID);
 
     // Single onSnapshot listener = 1 Firestore read on startup, 0 reads per UPI check
@@ -243,7 +306,6 @@ function resolveBankDetails(upiId) {
 let geminiPointer = 0;
 const keyCooldowns = new Map(); // index -> timestamp until available
 const COOLDOWN_MS = 60 * 1000;
-const INVALID_KEY_COOLDOWN_MS = 5 * 60 * 1000;
 
 async function generateAiInsight({ upiId, accountName, bankName, accountExists }) {
   const fallbackAi = {
@@ -272,7 +334,7 @@ async function generateAiInsight({ upiId, accountName, bankName, accountExists }
     const cooldownUntil = keyCooldowns.get(idx) || 0;
 
     if (Date.now() < cooldownUntil) {
-      continue; // Skip rate-limited or invalid key in cooldown
+      continue; // Skip rate-limited key in cooldown
     }
 
     const apiKey = GEMINI_KEYS[idx];
@@ -303,12 +365,6 @@ async function generateAiInsight({ upiId, accountName, bankName, accountExists }
         continue;
       }
 
-      if (res.status === 400 || res.status === 401 || res.status === 403) {
-        keyCooldowns.set(idx, Date.now() + INVALID_KEY_COOLDOWN_MS);
-        console.warn(`[Gemini] Key #${idx + 1} rejected (HTTP ${res.status}). Cooling down 5m.`);
-        continue;
-      }
-
       if (!res.ok) {
         console.warn(`[Gemini] Key #${idx + 1} failed with HTTP ${res.status}. Switching key.`);
         continue;
@@ -318,8 +374,7 @@ async function generateAiInsight({ upiId, accountName, bankName, accountExists }
       const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
       if (!rawText) continue;
 
-      const cleanedText = rawText.replace(/^```json\s*|^```\s*|```$/gim, "").trim();
-      const parsed = JSON.parse(cleanedText);
+      const parsed = JSON.parse(rawText);
       return {
         badge: parsed.badge || fallbackAi.badge,
         risk_level: parsed.risk_level || fallbackAi.risk_level,
@@ -335,9 +390,88 @@ async function generateAiInsight({ upiId, accountName, bankName, accountExists }
 }
 
 // -------------------- IMB PRODUCTION VERIFICATION --------------------
+async function verifyWithIMBProxied(upiId) {
+  const startedAt = Date.now();
+  imbProxyStats.totalCalls += 1;
+  imbProxyStats.lastCallAt = new Date().toISOString();
+
+  let lastErr = null;
+
+  for (let attempt = 0; attempt <= IMB_PROXY_MAX_RETRIES; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), IMB_PROXY_TIMEOUT_MS);
+
+    try {
+      const response = await undiciFetch(IMB_API_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-client-id": IMB_CLIENT_ID,
+          "x-client-secret": IMB_CLIENT_SECRET,
+        },
+        dispatcher: imbProxyAgent,
+        signal: controller.signal,
+        body: JSON.stringify({ upi_id: upiId }),
+      });
+
+      const rawText = await response.text();
+      let result;
+      try {
+        result = JSON.parse(rawText);
+      } catch {
+        throw new Error(`Invalid JSON from IMB (HTTP ${response.status})`);
+      }
+
+      const isSuccess =
+        response.ok &&
+        (result.response_code === 200 ||
+          String(result.status || "").toLowerCase() === "success") &&
+        result.data;
+
+      if (!isSuccess) {
+        const apiErr = new Error(result.message || `IMB error HTTP ${response.status}`);
+        apiErr.isImbApplicationError = true;
+        throw apiErr;
+      }
+
+      imbProxyStats.succeeded += 1;
+      imbProxyStats.lastLatencyMs = Date.now() - startedAt;
+      imbProxyStats.lastError = null;
+      return result;
+    } catch (err) {
+      lastErr = err;
+      const canRetry =
+        attempt < IMB_PROXY_MAX_RETRIES &&
+        !err.isImbApplicationError &&
+        isTransientProxyTransportError(err);
+
+      if (canRetry) {
+        imbProxyStats.retries += 1;
+        console.warn(
+          `[Proxy] Transient transport error for ${upiId} (${err.message}). Retrying once...`
+        );
+        continue;
+      }
+
+      imbProxyStats.failed += 1;
+      imbProxyStats.lastLatencyMs = Date.now() - startedAt;
+      imbProxyStats.lastError = err.message;
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  throw lastErr || new Error("IMB proxy request failed");
+}
+
 async function verifyWithIMB(upiId) {
   if (!IMB_CLIENT_ID || !IMB_CLIENT_SECRET) {
     throw new Error("IMB credentials missing");
+  }
+
+  if (imbProxyAgent) {
+    return verifyWithIMBProxied(upiId);
   }
 
   const controller = new AbortController();
@@ -380,7 +514,8 @@ async function verifyWithIMB(upiId) {
 }
 
 // -------------------- CORE VERIFICATION PIPELINE --------------------
-const UPI_REGEX = /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z0-9]{2,64}$/;
+const UPI_REGEX = /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z]{2,64}$/;
+const UPI_ALPHANUM_HANDLE_REGEX = /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z0-9]{2,64}$/;
 
 async function processUpiVerification(normalizedUpi) {
   // 1. Check RAM Cache (backed by Firestore onSnapshot)
@@ -434,7 +569,7 @@ async function processUpiVerification(normalizedUpi) {
 app.post("/api/verify-upi", verifyAppSecret, async (req, res) => {
   const rawUpi = String(req.body?.upi_id || "").trim().toLowerCase();
 
-  if (!UPI_REGEX.test(rawUpi)) {
+  if (!UPI_REGEX.test(rawUpi) && !UPI_ALPHANUM_HANDLE_REGEX.test(rawUpi)) {
     return res.status(400).json({
       success: false,
       status: "invalid_upi",
@@ -464,12 +599,65 @@ app.post("/api/verify-upi", verifyAppSecret, async (req, res) => {
   }
 });
 
+// Live IMB Proxy Outbound IP Diagnostic (Never exposes credentials)
+app.get("/api/proxy-check", verifyAppSecret, async (req, res) => {
+  if (!imbProxyAgent) {
+    return res.status(200).json({
+      ok: false,
+      proxy_enabled: false,
+      message: "IMB proxy agent is not active",
+    });
+  }
+
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+
+  try {
+    const ipRes = await undiciFetch("https://api.ipify.org?format=json", {
+      method: "GET",
+      dispatcher: imbProxyAgent,
+      signal: controller.signal,
+    });
+    const ipData = await ipRes.json();
+
+    return res.status(200).json({
+      ok: true,
+      proxy_enabled: true,
+      configured_exit_ip: imbProxyStats.exitIp,
+      detected_exit_ip: ipData.ip || null,
+      ip_matches: ipData.ip === imbProxyStats.exitIp,
+      latency_ms: Date.now() - startedAt,
+      stats: {
+        total_calls: imbProxyStats.totalCalls,
+        succeeded: imbProxyStats.succeeded,
+        failed: imbProxyStats.failed,
+        retries: imbProxyStats.retries,
+        last_latency_ms: imbProxyStats.lastLatencyMs,
+        last_error: imbProxyStats.lastError,
+      },
+    });
+  } catch (err) {
+    return res.status(502).json({
+      ok: false,
+      proxy_enabled: true,
+      configured_exit_ip: imbProxyStats.exitIp,
+      error: err.message,
+      latency_ms: Date.now() - startedAt,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
 // Lightweight ping for UptimeRobot / cron-job.org
 app.get("/ping", (req, res) => {
   res.status(200).json({
     ok: true,
     uptime_seconds: Math.floor((Date.now() - SERVER_START_TIME) / 1000),
     cached_upis: upiCache.size,
+    imb_proxy_enabled: imbProxyStats.enabled,
+    imb_proxy_ip: imbProxyStats.exitIp,
   });
 });
 
@@ -489,6 +677,8 @@ app.get("/", (req, res) => {
 
   const imbReady = Boolean(IMB_CLIENT_ID && IMB_CLIENT_SECRET);
   const activeCooldowns = Array.from(keyCooldowns.values()).filter((t) => t > Date.now()).length;
+  const proxyLatencyStr =
+    imbProxyStats.lastLatencyMs !== null ? `${imbProxyStats.lastLatencyMs}ms` : "Idle";
 
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -591,6 +781,14 @@ app.get("/", (req, res) => {
         <div class="value ${firestoreConnected ? "ok" : "warn"}">${firestoreConnected ? "Live Snapshot" : "RAM Only"}</div>
       </div>
       <div class="stat">
+        <div class="label">IMB Proxy Route</div>
+        <div class="value ${imbProxyStats.enabled ? "ok" : "warn"}">${imbProxyStats.enabled ? imbProxyStats.exitIp : "Direct Mode"}</div>
+      </div>
+      <div class="stat">
+        <div class="label">Proxy Calls</div>
+        <div class="value">${imbProxyStats.totalCalls} (${proxyLatencyStr})</div>
+      </div>
+      <div class="stat">
         <div class="label">Cached UPIs</div>
         <div class="value">${upiCache.size}</div>
       </div>
@@ -619,16 +817,26 @@ app.get("/", (req, res) => {
   res.status(200).send(html);
 });
 
-// Clean JSON Error Handler (for malformed JSON payloads or CORS rejections)
-app.use((err, req, res, next) => {
-  console.error("[Express Error]", err.message);
-  return res.status(err.status || 400).json({
-    success: false,
-    status: "error",
-    message: err.message || "Bad request",
-  });
+const server = app.listen(PORT, () => {
+  console.log(
+    `Server running on port ${PORT} | Gemini keys: ${GEMINI_KEYS.length} | Model: ${GEMINI_MODEL} | IMB Proxy: ${
+      imbProxyStats.enabled ? imbProxyStats.exitIp : "Direct"
+    }`
+  );
 });
 
-app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT} | Gemini keys: ${GEMINI_KEYS.length} | Model: ${GEMINI_MODEL}`);
-});
+// Cleanly close proxy pool sockets when Render spins down or redeploys
+function shutdownGracefully(signal) {
+  console.log(`[Server] Received ${signal}. Closing server and proxy pool...`);
+  server.close(async () => {
+    if (imbProxyAgent) {
+      try {
+        await imbProxyAgent.close();
+      } catch {}
+    }
+    process.exit(0);
+  });
+}
+
+process.on("SIGTERM", () => shutdownGracefully("SIGTERM"));
+process.on("SIGINT", () => shutdownGracefully("SIGINT"));
