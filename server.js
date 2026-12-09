@@ -1,0 +1,611 @@
+require("dotenv").config();
+const express = require("express");
+const cors = require("cors");
+const admin = require("firebase-admin");
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+const SERVER_START_TIME = Date.now();
+
+// -------------------- CONFIGURATION --------------------
+const IMB_API_URL = "https://secure.imbpayment.in/api/v1/verification/upi-verify";
+const IMB_CLIENT_ID = (process.env.IMB_CLIENT_ID || "").trim();
+const IMB_CLIENT_SECRET = (process.env.IMB_CLIENT_SECRET || "").trim();
+const IMB_MERCHANT_CODE = (process.env.IMB_MERCHANT_CODE || "").trim();
+const IMB_TIMEOUT_MS = 25000;
+
+const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
+const GEMINI_KEYS = (process.env.GEMINI_API_KEYS || "")
+  .split(",")
+  .map((k) => k.trim())
+  .filter(Boolean);
+
+const APP_SECRET = (process.env.APP_SECRET || "").trim();
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "*")
+  .split(",")
+  .map((o) => o.trim())
+  .filter(Boolean);
+
+const FIRESTORE_COLLECTION = "upi_cache";
+const FIRESTORE_DOC_ID = "records";
+
+// -------------------- MIDDLEWARE --------------------
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (!origin || ALLOWED_ORIGINS.includes("*") || ALLOWED_ORIGINS.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(new Error("Not allowed by CORS"));
+    },
+  })
+);
+app.use(express.json({ limit: "100kb" }));
+
+// Optional App Secret middleware for /api/* routes
+function verifyAppSecret(req, res, next) {
+  if (!APP_SECRET) return next();
+  const provided = req.headers["x-app-secret"];
+  if (provided !== APP_SECRET) {
+    return res.status(401).json({
+      success: false,
+      status: "unauthorized",
+      message: "Invalid app secret",
+    });
+  }
+  return next();
+}
+
+// -------------------- FIRESTORE SINGLE-DOC CACHE --------------------
+let db = null;
+let cacheDocRef = null;
+let firestoreConnected = false;
+let upiCache = new Map(); // RAM mirror of the single Firestore document
+const inFlightRequests = new Map(); // Prevents double-billing on double-clicks
+
+function encodeKey(upiId) {
+  return upiId.replace(/\./g, "__DOT__");
+}
+
+function decodeKey(safeKey) {
+  return safeKey.replace(/__DOT__/g, ".");
+}
+
+function initFirebase() {
+  const rawCred = process.env.FIREBASE_CREDENTIAL;
+  if (!rawCred) {
+    console.warn("[Firebase] FIREBASE_CREDENTIAL not set. Running in RAM-only cache mode.");
+    return;
+  }
+
+  try {
+    const serviceAccount = JSON.parse(rawCred);
+    if (serviceAccount.private_key) {
+      serviceAccount.private_key = serviceAccount.private_key.replace(/\\n/g, "\n");
+    }
+
+    if (!admin.apps.length) {
+      admin.initializeApp({
+        credential: admin.credential.cert(serviceAccount),
+      });
+    }
+
+    db = admin.firestore();
+    cacheDocRef = db.collection(FIRESTORE_COLLECTION).doc(FIRESTORE_DOC_ID);
+
+    // Single onSnapshot listener = 1 Firestore read on startup, 0 reads per UPI check
+    cacheDocRef.onSnapshot(
+      (docSnap) => {
+        firestoreConnected = true;
+        if (docSnap.exists) {
+          const data = docSnap.data() || {};
+          const nextCache = new Map();
+          for (const [safeKey, value] of Object.entries(data)) {
+            if (value && typeof value === "object") {
+              nextCache.set(decodeKey(safeKey), value);
+            }
+          }
+          upiCache = nextCache;
+          console.log(`[Firebase] Snapshot synced. Cached UPIs in RAM: ${upiCache.size}`);
+        } else {
+          upiCache = new Map();
+          console.log("[Firebase] Snapshot connected. Cache document will be created on first save.");
+        }
+      },
+      (err) => {
+        firestoreConnected = false;
+        console.error("[Firebase] Snapshot listener error:", err.message);
+      }
+    );
+  } catch (err) {
+    firestoreConnected = false;
+    console.error("[Firebase] Initialization failed:", err.message);
+  }
+}
+
+async function saveToCache(upiId, record) {
+  upiCache.set(upiId, record);
+  if (!cacheDocRef) return;
+
+  try {
+    const safeKey = encodeKey(upiId);
+    await cacheDocRef.set({ [safeKey]: record }, { merge: true });
+  } catch (err) {
+    console.error(`[Firebase] Failed to persist ${upiId}:`, err.message);
+  }
+}
+
+initFirebase();
+
+// -------------------- BANK & LOGO MAPPER --------------------
+const DEFAULT_LOGO =
+  "https://t2.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://www.npci.org.in&size=128";
+
+function logoFromDomain(domain) {
+  return `https://t2.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://${domain}&size=128`;
+}
+
+const HANDLE_BANK_MAP = {
+  // Google Pay
+  oksbi: { bank: "State Bank of India (Google Pay)", domain: "sbi.co.in" },
+  okhdfcbank: { bank: "HDFC Bank (Google Pay)", domain: "hdfcbank.com" },
+  okicici: { bank: "ICICI Bank (Google Pay)", domain: "icicibank.com" },
+  okaxis: { bank: "Axis Bank (Google Pay)", domain: "axisbank.com" },
+
+  // PhonePe
+  ybl: { bank: "Yes Bank (PhonePe)", domain: "yesbank.in" },
+  ibl: { bank: "ICICI Bank (PhonePe)", domain: "icicibank.com" },
+  axl: { bank: "Axis Bank (PhonePe)", domain: "axisbank.com" },
+
+  // Paytm
+  paytm: { bank: "Paytm Payments Bank", domain: "paytm.com" },
+  ptyes: { bank: "Yes Bank (Paytm)", domain: "yesbank.in" },
+  ptaxis: { bank: "Axis Bank (Paytm)", domain: "axisbank.com" },
+  pthdfc: { bank: "HDFC Bank (Paytm)", domain: "hdfcbank.com" },
+  ptsbi: { bank: "State Bank of India (Paytm)", domain: "sbi.co.in" },
+
+  // Amazon Pay / CRED / MobiKwik / Slice / Navi / Jupiter
+  apl: { bank: "Axis Bank (Amazon Pay)", domain: "amazon.in" },
+  rapl: { bank: "RBL Bank (Amazon Pay)", domain: "rblbank.com" },
+  axisb: { bank: "Axis Bank (CRED)", domain: "axisbank.com" },
+  ikwik: { bank: "HDFC Bank (MobiKwik)", domain: "mobikwik.com" },
+  slice: { bank: "Slice Small Finance Bank", domain: "sliceit.com" },
+  naviaxis: { bank: "Axis Bank (Navi)", domain: "navi.com" },
+  jupiteraxis: { bank: "Axis Bank (Jupiter)", domain: "jupiter.money" },
+  freecharge: { bank: "Axis Bank (Freecharge)", domain: "freecharge.in" },
+  superyes: { bank: "Yes Bank (Super.Money)", domain: "yesbank.in" },
+
+  // Direct Bank Handles
+  sbi: { bank: "State Bank of India", domain: "sbi.co.in" },
+  hdfcbank: { bank: "HDFC Bank", domain: "hdfcbank.com" },
+  hdfc: { bank: "HDFC Bank", domain: "hdfcbank.com" },
+  payzapp: { bank: "HDFC Bank (PayZapp)", domain: "hdfcbank.com" },
+  icici: { bank: "ICICI Bank", domain: "icicibank.com" },
+  axisbank: { bank: "Axis Bank", domain: "axisbank.com" },
+  kotak: { bank: "Kotak Mahindra Bank", domain: "kotak.com" },
+  barodampay: { bank: "Bank of Baroda", domain: "bankofbaroda.in" },
+  cnrb: { bank: "Canara Bank", domain: "canarabank.com" },
+  pnb: { bank: "Punjab National Bank", domain: "pnbindia.in" },
+  unionbank: { bank: "Union Bank of India", domain: "unionbankofindia.co.in" },
+  uboi: { bank: "Union Bank of India", domain: "unionbankofindia.co.in" },
+  indus: { bank: "IndusInd Bank", domain: "indusind.com" },
+  federal: { bank: "Federal Bank", domain: "federalbank.co.in" },
+  fbl: { bank: "Federal Bank", domain: "federalbank.co.in" },
+  idfcfirst: { bank: "IDFC FIRST Bank", domain: "idfcfirstbank.com" },
+  idfcbank: { bank: "IDFC FIRST Bank", domain: "idfcfirstbank.com" },
+  rbl: { bank: "RBL Bank", domain: "rblbank.com" },
+  yesbank: { bank: "Yes Bank", domain: "yesbank.in" },
+  jio: { bank: "Jio Payments Bank", domain: "jiopaymentsbank.com" },
+  airtel: { bank: "Airtel Payments Bank", domain: "airtel.in" },
+  postbank: { bank: "India Post Payments Bank", domain: "ippbonline.com" },
+  iob: { bank: "Indian Overseas Bank", domain: "iob.in" },
+  indianbank: { bank: "Indian Bank", domain: "indianbank.in" },
+  kvb: { bank: "Karur Vysya Bank", domain: "kvb.co.in" },
+  kvbl: { bank: "Karur Vysya Bank", domain: "kvb.co.in" },
+  tmb: { bank: "Tamilnad Mercantile Bank", domain: "tmb.in" },
+  sib: { bank: "South Indian Bank", domain: "southindianbank.com" },
+  cbi: { bank: "Central Bank of India", domain: "centralbankofindia.co.in" },
+  mahb: { bank: "Bank of Maharashtra", domain: "bankofmaharashtra.in" },
+  bandhan: { bank: "Bandhan Bank", domain: "bandhanbank.com" },
+  aubank: { bank: "AU Small Finance Bank", domain: "aubank.in" },
+  equitas: { bank: "Equitas Small Finance Bank", domain: "equitasbank.com" },
+  hsbc: { bank: "HSBC India", domain: "hsbc.co.in" },
+  dbs: { bank: "DBS Bank India", domain: "dbs.com" },
+  upi: { bank: "BHIM UPI (NPCI)", domain: "npci.org.in" },
+};
+
+function resolveBankDetails(upiId) {
+  const parts = upiId.split("@");
+  const handle = (parts[1] || "").toLowerCase();
+  const match = HANDLE_BANK_MAP[handle];
+
+  if (match) {
+    return {
+      handle: `@${handle}`,
+      bank_name: match.bank,
+      bank_logo: logoFromDomain(match.domain),
+    };
+  }
+
+  return {
+    handle: handle ? `@${handle}` : "",
+    bank_name: handle ? `${handle.toUpperCase()} (UPI PSP)` : "UPI Bank",
+    bank_logo: DEFAULT_LOGO,
+  };
+}
+
+// -------------------- GEMINI 3.5 FLASH-LITE ROUND-ROBIN --------------------
+let geminiPointer = 0;
+const keyCooldowns = new Map(); // index -> timestamp until available
+const COOLDOWN_MS = 60 * 1000;
+
+async function generateAiInsight({ upiId, accountName, bankName, accountExists }) {
+  const fallbackAi = {
+    badge: accountExists ? "Verified UPI" : "Unverified UPI",
+    risk_level: accountExists ? "low" : "high",
+    summary: accountExists
+      ? `Active UPI ID registered under ${accountName} (${bankName}).`
+      : "This UPI ID could not be confirmed as an active bank account.",
+    model_used: "fallback",
+  };
+
+  if (!GEMINI_KEYS.length) return fallbackAi;
+
+  const totalKeys = GEMINI_KEYS.length;
+  const startPointer = geminiPointer;
+  geminiPointer = (geminiPointer + 1) % totalKeys;
+
+  const prompt = [
+    "You are a concise Indian UPI payment verification assistant.",
+    "Return ONLY valid JSON with keys: badge (max 3 words), risk_level (low|medium|high), summary (1 short sentence under 18 words).",
+    `Data: upi_id=${upiId}, account_name=${accountName || "N/A"}, bank_name=${bankName}, account_exists=${accountExists}.`,
+  ].join("\n");
+
+  for (let attempt = 0; attempt < totalKeys; attempt++) {
+    const idx = (startPointer + attempt) % totalKeys;
+    const cooldownUntil = keyCooldowns.get(idx) || 0;
+
+    if (Date.now() < cooldownUntil) {
+      continue; // Skip rate-limited key in cooldown
+    }
+
+    const apiKey = GEMINI_KEYS[idx];
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      GEMINI_MODEL
+    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10000);
+
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            responseMimeType: "application/json",
+          },
+        }),
+      });
+      clearTimeout(timer);
+
+      if (res.status === 429) {
+        keyCooldowns.set(idx, Date.now() + COOLDOWN_MS);
+        console.warn(`[Gemini] Key #${idx + 1} rate limited (429). Cooling down 60s.`);
+        continue;
+      }
+
+      if (!res.ok) {
+        console.warn(`[Gemini] Key #${idx + 1} failed with HTTP ${res.status}. Switching key.`);
+        continue;
+      }
+
+      const data = await res.json();
+      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!rawText) continue;
+
+      const parsed = JSON.parse(rawText);
+      return {
+        badge: parsed.badge || fallbackAi.badge,
+        risk_level: parsed.risk_level || fallbackAi.risk_level,
+        summary: parsed.summary || fallbackAi.summary,
+        model_used: GEMINI_MODEL,
+      };
+    } catch (err) {
+      console.warn(`[Gemini] Key #${idx + 1} error: ${err.message}. Switching key.`);
+    }
+  }
+
+  return fallbackAi;
+}
+
+// -------------------- IMB PRODUCTION VERIFICATION --------------------
+async function verifyWithIMB(upiId) {
+  if (!IMB_CLIENT_ID || !IMB_CLIENT_SECRET) {
+    throw new Error("IMB credentials missing");
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), IMB_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(IMB_API_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-client-id": IMB_CLIENT_ID,
+        "x-client-secret": IMB_CLIENT_SECRET,
+      },
+      signal: controller.signal,
+      body: JSON.stringify({ upi_id: upiId }),
+    });
+
+    const rawText = await response.text();
+    let result;
+    try {
+      result = JSON.parse(rawText);
+    } catch {
+      throw new Error("Invalid JSON from IMB");
+    }
+
+    const isSuccess =
+      response.ok &&
+      (result.response_code === 200 ||
+        String(result.status || "").toLowerCase() === "success") &&
+      result.data;
+
+    if (!isSuccess) {
+      throw new Error(result.message || `IMB error HTTP ${response.status}`);
+    }
+
+    return result;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// -------------------- CORE VERIFICATION PIPELINE --------------------
+const UPI_REGEX = /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z]{2,64}$/;
+
+async function processUpiVerification(normalizedUpi) {
+  // 1. Check RAM Cache (backed by Firestore onSnapshot)
+  if (upiCache.has(normalizedUpi)) {
+    return { ...upiCache.get(normalizedUpi), cached: true };
+  }
+
+  // 2. Call IMB Production API
+  const imbResponse = await verifyWithIMB(normalizedUpi);
+  const imbData = imbResponse.data || {};
+  const bankInfo = resolveBankDetails(normalizedUpi);
+
+  const accountExists = Boolean(imbData.account_exists);
+  const accountName = (imbData.holder_name || "").trim();
+
+  // 3. Call Gemini 3.5 Flash-Lite (Round-Robin + Failover)
+  const ai = await generateAiInsight({
+    upiId: normalizedUpi,
+    accountName,
+    bankName: bankInfo.bank_name,
+    accountExists,
+  });
+
+  const record = {
+    success: true,
+    status: accountExists ? "verified" : "not_found",
+    upi_id: imbData.upi_id || normalizedUpi,
+    account_exists: accountExists,
+    account_name: accountName,
+    bank_name: bankInfo.bank_name,
+    bank_logo: bankInfo.bank_logo,
+    handle: bankInfo.handle,
+    imb_status: imbData.status || imbResponse.status || "",
+    imb_note: imbData.note || "",
+    request_id: imbData.request_id || imbResponse?.meta?.request_id || "",
+    ai,
+    verified_at: new Date().toISOString(),
+  };
+
+  // 4. Persist to single Firestore document (only valid/verified accounts to keep doc clean)
+  if (accountExists) {
+    await saveToCache(normalizedUpi, record);
+  }
+
+  return { ...record, cached: false };
+}
+
+// -------------------- ROUTES --------------------
+
+// POST /api/verify-upi
+app.post("/api/verify-upi", verifyAppSecret, async (req, res) => {
+  const rawUpi = String(req.body?.upi_id || "").trim().toLowerCase();
+
+  if (!UPI_REGEX.test(rawUpi)) {
+    return res.status(400).json({
+      success: false,
+      status: "invalid_upi",
+      message: "Invalid UPI ID format",
+    });
+  }
+
+  try {
+    // In-flight deduplication so double-clicks never double-charge IMB
+    let promise = inFlightRequests.get(rawUpi);
+    if (!promise) {
+      promise = processUpiVerification(rawUpi).finally(() => {
+        inFlightRequests.delete(rawUpi);
+      });
+      inFlightRequests.set(rawUpi, promise);
+    }
+
+    const payload = await promise;
+    return res.status(200).json(payload);
+  } catch (err) {
+    console.error(`[Verify Failed] ${rawUpi}:`, err.message);
+    return res.status(502).json({
+      success: false,
+      status: "response failed",
+      message: "response failed",
+    });
+  }
+});
+
+// Lightweight ping for UptimeRobot / cron-job.org
+app.get("/ping", (req, res) => {
+  res.status(200).json({
+    ok: true,
+    uptime_seconds: Math.floor((Date.now() - SERVER_START_TIME) / 1000),
+    cached_upis: upiCache.size,
+  });
+});
+
+// Dark-Mode Mobile-Friendly Health Dashboard
+app.get("/", (req, res) => {
+  const uptimeSec = Math.floor((Date.now() - SERVER_START_TIME) / 1000);
+  const hrs = Math.floor(uptimeSec / 3600);
+  const mins = Math.floor((uptimeSec % 3600) / 60);
+  const secs = uptimeSec % 60;
+  const uptimeStr = `${hrs}h ${mins}m ${secs}s`;
+
+  const istTime = new Date().toLocaleString("en-IN", {
+    timeZone: "Asia/Kolkata",
+    dateStyle: "medium",
+    timeStyle: "medium",
+  });
+
+  const imbReady = Boolean(IMB_CLIENT_ID && IMB_CLIENT_SECRET);
+  const activeCooldowns = Array.from(keyCooldowns.values()).filter((t) => t > Date.now()).length;
+
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>UPI Verify Gateway • Status</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0b0f17;
+      color: #e5e7eb;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .card {
+      width: 100%;
+      max-width: 460px;
+      background: #121826;
+      border: 1px solid #1f2937;
+      border-radius: 18px;
+      padding: 24px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 20px;
+    }
+    .title { font-size: 18px; font-weight: 700; color: #f9fafb; }
+    .subtitle { font-size: 12px; color: #9ca3af; margin-top: 2px; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: rgba(16, 185, 129, 0.14);
+      color: #34d399;
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.4px;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #10b981;
+      box-shadow: 0 0 8px #10b981;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .stat {
+      background: #0d1320;
+      border: 1px solid #1f2937;
+      border-radius: 12px;
+      padding: 14px;
+    }
+    .label { font-size: 11px; color: #9ca3af; text-transform: uppercase; letter-spacing: 0.5px; }
+    .value { font-size: 16px; font-weight: 700; color: #f3f4f6; margin-top: 6px; }
+    .ok { color: #34d399; }
+    .warn { color: #fbbf24; }
+    .footer {
+      border-top: 1px solid #1f2937;
+      padding-top: 14px;
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: #6b7280;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="header">
+      <div>
+        <div class="title">UPI Verify Gateway</div>
+        <div class="subtitle">${IMB_MERCHANT_CODE || "Production Engine"} • ${GEMINI_MODEL}</div>
+      </div>
+      <div class="badge"><span class="dot"></span>OPERATIONAL</div>
+    </div>
+
+    <div class="grid">
+      <div class="stat">
+        <div class="label">IMB Gateway</div>
+        <div class="value ${imbReady ? "ok" : "warn"}">${imbReady ? "Production Ready" : "Keys Missing"}</div>
+      </div>
+      <div class="stat">
+        <div class="label">Firestore Sync</div>
+        <div class="value ${firestoreConnected ? "ok" : "warn"}">${firestoreConnected ? "Live Snapshot" : "RAM Only"}</div>
+      </div>
+      <div class="stat">
+        <div class="label">Cached UPIs</div>
+        <div class="value">${upiCache.size}</div>
+      </div>
+      <div class="stat">
+        <div class="label">Gemini Key Pool</div>
+        <div class="value">${GEMINI_KEYS.length} Keys (Ptr #${GEMINI_KEYS.length ? geminiPointer + 1 : 0})</div>
+      </div>
+      <div class="stat">
+        <div class="label">Keys in Cooldown</div>
+        <div class="value">${activeCooldowns}</div>
+      </div>
+      <div class="stat">
+        <div class="label">Uptime</div>
+        <div class="value">${uptimeStr}</div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span>POST /api/verify-upi</span>
+      <span>${istTime} IST</span>
+    </div>
+  </div>
+</body>
+</html>`;
+
+  res.status(200).send(html);
+});
+
+app.listen(PORT, () => {
+  console.log(`Server running on port ${PORT} | Gemini keys: ${GEMINI_KEYS.length} | Model: ${GEMINI_MODEL}`);
+});
