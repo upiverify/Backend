@@ -2,6 +2,8 @@ require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
 const admin = require("firebase-admin");
+const { initializeApp, getApps, cert } = require("firebase-admin/app");
+const { getFirestore } = require("firebase-admin/firestore");
 const { ProxyAgent, fetch: undiciFetch } = require("undici");
 
 const app = express();
@@ -40,33 +42,60 @@ const imbProxyStats = {
   lastError: null,
 };
 
+function describeErrorChain(err) {
+  const parts = [];
+  let cursor = err;
+  let depth = 0;
+  while (cursor && depth < 5) {
+    const code = cursor.code ? `[${cursor.code}] ` : "";
+    const msg = cursor.message || String(cursor);
+    if (msg) parts.push(`${code}${msg}`);
+    cursor = cursor.cause;
+    depth += 1;
+  }
+  return parts.join(" -> ") || "Unknown error";
+}
+
 let imbProxyAgent = null;
 if (IMB_PROXY_URL) {
   try {
     const parsedProxy = new URL(IMB_PROXY_URL);
+    const cleanProxyUri = `${parsedProxy.protocol}//${parsedProxy.hostname}${
+      parsedProxy.port ? `:${parsedProxy.port}` : ""
+    }`;
+    const proxyUser = decodeURIComponent(parsedProxy.username || "");
+    const proxyPass = decodeURIComponent(parsedProxy.password || "");
+
     imbProxyStats.host = `${parsedProxy.hostname}:${parsedProxy.port || "80"}`;
     imbProxyStats.exitIp = parsedProxy.hostname;
-    imbProxyAgent = new ProxyAgent({
-      uri: IMB_PROXY_URL,
-      connect: {
-        timeout: 15000,
-      },
+
+    const proxyOptions = {
+      uri: cleanProxyUri,
       headersTimeout: IMB_PROXY_TIMEOUT_MS,
       bodyTimeout: IMB_PROXY_TIMEOUT_MS,
-    });
+    };
+
+    if (proxyUser || proxyPass) {
+      proxyOptions.token = `Basic ${Buffer.from(`${proxyUser}:${proxyPass}`).toString("base64")}`;
+    }
+
+    imbProxyAgent = new ProxyAgent(proxyOptions);
     imbProxyStats.enabled = true;
-    console.log(`[Proxy] IMB-only static IP routing active (${imbProxyStats.exitIp})`);
+    console.log(`[Proxy] IMB-only static IP routing active (${imbProxyStats.exitIp}:${parsedProxy.port || "80"})`);
   } catch (err) {
     imbProxyStats.enabled = false;
-    imbProxyStats.lastError = err.message;
-    console.error("[Proxy] Failed to initialize IMB ProxyAgent:", err.message);
+    imbProxyStats.lastError = describeErrorChain(err);
+    console.error("[Proxy] Failed to initialize IMB ProxyAgent:", imbProxyStats.lastError);
   }
 }
 
 function isTransientProxyTransportError(err) {
   if (!err || err.name === "AbortError") return false;
+  const fullChain = describeErrorChain(err).toLowerCase();
+  if (fullChain.includes("407") || fullChain.includes("proxy authentication")) {
+    return false; // Do not retry auth rejections
+  }
   const code = err.code || err.cause?.code || "";
-  const msg = String(err.message || "").toLowerCase();
   return (
     [
       "ECONNRESET",
@@ -76,9 +105,9 @@ function isTransientProxyTransportError(err) {
       "UND_ERR_CONNECT_TIMEOUT",
       "UND_ERR_SOCKET",
     ].includes(code) ||
-    msg.includes("socket") ||
-    msg.includes("proxy") ||
-    msg.includes("fetch failed")
+    fullChain.includes("socket") ||
+    fullChain.includes("proxy") ||
+    fullChain.includes("fetch failed")
   );
 }
 
@@ -152,13 +181,14 @@ function initFirebase() {
       serviceAccount.private_key = serviceAccount.private_key.replace(/\\n/g, "\n");
     }
 
-    if (!admin.apps.length) {
-      admin.initializeApp({
-        credential: admin.credential.cert(serviceAccount),
+    // Modular firebase-admin v14+ initialization (compatible with v14.5.1)
+    if (!getApps().length) {
+      initializeApp({
+        credential: cert(serviceAccount),
       });
     }
 
-    db = admin.firestore();
+    db = getFirestore();
     cacheDocRef = db.collection(FIRESTORE_COLLECTION).doc(FIRESTORE_DOC_ID);
 
     // Single onSnapshot listener = 1 Firestore read on startup, 0 reads per UPI check
@@ -440,6 +470,7 @@ async function verifyWithIMBProxied(upiId) {
       return result;
     } catch (err) {
       lastErr = err;
+      const detailedError = describeErrorChain(err);
       const canRetry =
         attempt < IMB_PROXY_MAX_RETRIES &&
         !err.isImbApplicationError &&
@@ -448,14 +479,14 @@ async function verifyWithIMBProxied(upiId) {
       if (canRetry) {
         imbProxyStats.retries += 1;
         console.warn(
-          `[Proxy] Transient transport error for ${upiId} (${err.message}). Retrying once...`
+          `[Proxy] Transient transport error for ${upiId} (${detailedError}). Retrying once...`
         );
         continue;
       }
 
       imbProxyStats.failed += 1;
       imbProxyStats.lastLatencyMs = Date.now() - startedAt;
-      imbProxyStats.lastError = err.message;
+      imbProxyStats.lastError = detailedError;
       throw err;
     } finally {
       clearTimeout(timer);
@@ -590,7 +621,7 @@ app.post("/api/verify-upi", verifyAppSecret, async (req, res) => {
     const payload = await promise;
     return res.status(200).json(payload);
   } catch (err) {
-    console.error(`[Verify Failed] ${rawUpi}:`, err.message);
+    console.error(`[Verify Failed] ${rawUpi}:`, describeErrorChain(err));
     return res.status(502).json({
       success: false,
       status: "response failed",
@@ -642,7 +673,7 @@ app.get("/api/proxy-check", verifyAppSecret, async (req, res) => {
       ok: false,
       proxy_enabled: true,
       configured_exit_ip: imbProxyStats.exitIp,
-      error: err.message,
+      error: describeErrorChain(err),
       latency_ms: Date.now() - startedAt,
     });
   } finally {
