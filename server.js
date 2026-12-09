@@ -1,7 +1,8 @@
 require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
-const admin = require("firebase-admin");
+const { initializeApp, cert, getApps } = require("firebase-admin/app");
+const { getFirestore } = require("firebase-admin/firestore");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -15,10 +16,14 @@ const IMB_MERCHANT_CODE = (process.env.IMB_MERCHANT_CODE || "").trim();
 const IMB_TIMEOUT_MS = 25000;
 
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
-const GEMINI_KEYS = (process.env.GEMINI_API_KEYS || "")
-  .split(",")
-  .map((k) => k.trim())
-  .filter(Boolean);
+const GEMINI_KEYS = Array.from(
+  new Set(
+    (process.env.GEMINI_API_KEYS || "")
+      .split(/[\r\n,\s]+/)
+      .map((k) => k.trim())
+      .filter((k) => k.length >= 20 && /^[A-Za-z0-9._-]+$/.test(k) && !k.startsWith("http"))
+  )
+);
 
 const APP_SECRET = (process.env.APP_SECRET || "").trim();
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "*")
@@ -72,7 +77,7 @@ function decodeKey(safeKey) {
 }
 
 function initFirebase() {
-  const rawCred = process.env.FIREBASE_CREDENTIAL;
+  const rawCred = (process.env.FIREBASE_CREDENTIAL || "").trim();
   if (!rawCred) {
     console.warn("[Firebase] FIREBASE_CREDENTIAL not set. Running in RAM-only cache mode.");
     return;
@@ -84,13 +89,13 @@ function initFirebase() {
       serviceAccount.private_key = serviceAccount.private_key.replace(/\\n/g, "\n");
     }
 
-    if (!admin.apps.length) {
-      admin.initializeApp({
-        credential: admin.credential.cert(serviceAccount),
+    if (!getApps().length) {
+      initializeApp({
+        credential: cert(serviceAccount),
       });
     }
 
-    db = admin.firestore();
+    db = getFirestore();
     cacheDocRef = db.collection(FIRESTORE_COLLECTION).doc(FIRESTORE_DOC_ID);
 
     // Single onSnapshot listener = 1 Firestore read on startup, 0 reads per UPI check
@@ -238,6 +243,7 @@ function resolveBankDetails(upiId) {
 let geminiPointer = 0;
 const keyCooldowns = new Map(); // index -> timestamp until available
 const COOLDOWN_MS = 60 * 1000;
+const INVALID_KEY_COOLDOWN_MS = 5 * 60 * 1000;
 
 async function generateAiInsight({ upiId, accountName, bankName, accountExists }) {
   const fallbackAi = {
@@ -266,7 +272,7 @@ async function generateAiInsight({ upiId, accountName, bankName, accountExists }
     const cooldownUntil = keyCooldowns.get(idx) || 0;
 
     if (Date.now() < cooldownUntil) {
-      continue; // Skip rate-limited key in cooldown
+      continue; // Skip rate-limited or invalid key in cooldown
     }
 
     const apiKey = GEMINI_KEYS[idx];
@@ -297,6 +303,12 @@ async function generateAiInsight({ upiId, accountName, bankName, accountExists }
         continue;
       }
 
+      if (res.status === 400 || res.status === 401 || res.status === 403) {
+        keyCooldowns.set(idx, Date.now() + INVALID_KEY_COOLDOWN_MS);
+        console.warn(`[Gemini] Key #${idx + 1} rejected (HTTP ${res.status}). Cooling down 5m.`);
+        continue;
+      }
+
       if (!res.ok) {
         console.warn(`[Gemini] Key #${idx + 1} failed with HTTP ${res.status}. Switching key.`);
         continue;
@@ -306,7 +318,8 @@ async function generateAiInsight({ upiId, accountName, bankName, accountExists }
       const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
       if (!rawText) continue;
 
-      const parsed = JSON.parse(rawText);
+      const cleanedText = rawText.replace(/^```json\s*|^```\s*|```$/gim, "").trim();
+      const parsed = JSON.parse(cleanedText);
       return {
         badge: parsed.badge || fallbackAi.badge,
         risk_level: parsed.risk_level || fallbackAi.risk_level,
@@ -367,7 +380,7 @@ async function verifyWithIMB(upiId) {
 }
 
 // -------------------- CORE VERIFICATION PIPELINE --------------------
-const UPI_REGEX = /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z]{2,64}$/;
+const UPI_REGEX = /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z0-9]{2,64}$/;
 
 async function processUpiVerification(normalizedUpi) {
   // 1. Check RAM Cache (backed by Firestore onSnapshot)
@@ -604,6 +617,16 @@ app.get("/", (req, res) => {
 </html>`;
 
   res.status(200).send(html);
+});
+
+// Clean JSON Error Handler (for malformed JSON payloads or CORS rejections)
+app.use((err, req, res, next) => {
+  console.error("[Express Error]", err.message);
+  return res.status(err.status || 400).json({
+    success: false,
+    status: "error",
+    message: err.message || "Bad request",
+  });
 });
 
 app.listen(PORT, () => {
