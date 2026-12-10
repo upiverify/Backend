@@ -125,6 +125,13 @@ const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "*")
 
 const FIRESTORE_COLLECTION = "upi_cache";
 const FIRESTORE_DOC_ID = "records";
+const FIRESTORE_INVALID_DOC_ID = "invalid_records";
+const INVALID_CACHE_TTL_DAYS = 30;
+const INVALID_CACHE_TTL_MS = INVALID_CACHE_TTL_DAYS * 24 * 60 * 60 * 1000;
+const INVALID_PURGE_INTERVAL_MS = 24 * 60 * 60 * 1000; // Daily batched cleanup sweep
+const INVALID_PURGE_BATCH_SIZE = 400; // Safely under Firestore's 500 field-transform limit
+const INVALID_CACHE_MAX_ENTRIES = 4500; // Soft cap to stay safely below Firestore's 1 MiB doc limit
+const INVALID_SNAPSHOT_PURGE_COOLDOWN_MS = 60 * 1000; // Prevents retry storms on transient Firestore errors
 
 // -------------------- MIDDLEWARE --------------------
 app.use(
@@ -156,9 +163,28 @@ function verifyAppSecret(req, res, next) {
 // -------------------- FIRESTORE SINGLE-DOC CACHE --------------------
 let db = null;
 let cacheDocRef = null;
+let invalidCacheDocRef = null;
 let firestoreConnected = false;
+let invalidFirestoreConnected = false;
 let upiCache = new Map(); // RAM mirror of the single Firestore document
+let invalidUpiCache = new Map(); // RAM mirror of the 30-day invalid UPI Firestore document
 const inFlightRequests = new Map(); // Prevents double-billing on double-clicks
+
+let invalidPurgeTimer = null;
+let invalidPurgeRunning = false;
+let lastSnapshotPurgeAttemptAt = 0;
+
+const invalidCacheStats = {
+  cacheHits: 0,
+  expiredRevalidations: 0,
+  promotedToValid: 0,
+  totalPurged: 0,
+  totalEvicted: 0,
+  lastPurgeCount: 0,
+  lastPurgeAt: null,
+  lastSweepAt: null,
+  lastPurgeReason: null,
+};
 
 function encodeKey(upiId) {
   return upiId.replace(/\./g, "__DOT__");
@@ -166,6 +192,183 @@ function encodeKey(upiId) {
 
 function decodeKey(safeKey) {
   return safeKey.replace(/__DOT__/g, ".");
+}
+
+function getInvalidEntryExpiresAtMs(entry) {
+  if (!entry || typeof entry !== "object") return 0;
+  if (typeof entry.expires_at === "number" && Number.isFinite(entry.expires_at)) {
+    return entry.expires_at;
+  }
+  if (typeof entry.expires_at === "string") {
+    const parsed = Date.parse(entry.expires_at);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  if (typeof entry.verified_at === "string") {
+    const verifiedMs = Date.parse(entry.verified_at);
+    if (Number.isFinite(verifiedMs)) return verifiedMs + INVALID_CACHE_TTL_MS;
+  }
+  return 0;
+}
+
+function isInvalidEntryActive(entry, nowMs = Date.now()) {
+  const expiresAtMs = getInvalidEntryExpiresAtMs(entry);
+  return expiresAtMs > nowMs;
+}
+
+function buildCompactInvalidEntry(record, nowMs = Date.now()) {
+  const expiresAtMs = nowMs + INVALID_CACHE_TTL_MS;
+  const aiObj = record?.ai && typeof record.ai === "object" ? record.ai : {};
+  const summary =
+    String(aiObj.summary || "").trim() ||
+    "This UPI ID could not be confirmed as an active bank account.";
+
+  return {
+    verified_at: record.verified_at || new Date(nowMs).toISOString(),
+    expires_at: expiresAtMs,
+    imb_status: String(record.imb_status || "not_found").slice(0, 64),
+    imb_note: String(record.imb_note || "").slice(0, 160),
+    request_id: String(record.request_id || "").slice(0, 96),
+    ai: {
+      badge: "Unverified UPI",
+      risk_level: "high",
+      summary: summary.slice(0, 240),
+      model_used: String(aiObj.model_used || GEMINI_MODEL || "fallback").slice(0, 64),
+    },
+  };
+}
+
+function reconstructInvalidRecord(normalizedUpi, compactEntry) {
+  const bankInfo = resolveBankDetails(normalizedUpi);
+  const expiresAtMs = getInvalidEntryExpiresAtMs(compactEntry);
+  const savedAi = compactEntry?.ai && typeof compactEntry.ai === "object" ? compactEntry.ai : {};
+  const fallbackSummary = "This UPI ID could not be confirmed as an active bank account.";
+  const rawSummary = String(savedAi.summary || "").trim();
+  const safeSummary =
+    !rawSummary ||
+    (/\b(verified|active|valid|registered|legitimate|safe to pay)\b/i.test(rawSummary) &&
+      !/\b(not|unverified|no|invalid|inactive|cannot|could not|do not|don't)\b/i.test(rawSummary))
+      ? fallbackSummary
+      : rawSummary;
+
+  return {
+    success: true,
+    status: "not_found",
+    upi_id: normalizedUpi,
+    account_exists: false,
+    account_name: "",
+    bank_name: bankInfo.bank_name,
+    bank_logo: bankInfo.bank_logo,
+    handle: bankInfo.handle,
+    imb_status: compactEntry?.imb_status || "not_found",
+    imb_note: compactEntry?.imb_note || "",
+    request_id: compactEntry?.request_id || "",
+    ai: {
+      badge: "Unverified UPI",
+      risk_level: "high",
+      summary: safeSummary,
+      model_used: savedAi.model_used || GEMINI_MODEL || "fallback",
+    },
+    verified_at: compactEntry?.verified_at || new Date().toISOString(),
+    cache_expires_at: expiresAtMs ? new Date(expiresAtMs).toISOString() : null,
+  };
+}
+
+function hasExpiredOrOverflowInvalidEntries(nowMs = Date.now()) {
+  if (invalidUpiCache.size > INVALID_CACHE_MAX_ENTRIES) return true;
+  for (const entry of invalidUpiCache.values()) {
+    if (!isInvalidEntryActive(entry, nowMs)) return true;
+  }
+  return false;
+}
+
+async function purgeExpiredInvalidCache(reason = "scheduled") {
+  if (invalidPurgeRunning) {
+    return { purged: 0, evicted: 0, skipped: true };
+  }
+
+  invalidPurgeRunning = true;
+  const nowMs = Date.now();
+  invalidCacheStats.lastSweepAt = new Date(nowMs).toISOString();
+
+  try {
+    const expiredUpis = [];
+    const activeEntries = [];
+
+    for (const [upiId, entry] of invalidUpiCache.entries()) {
+      const expiresAtMs = getInvalidEntryExpiresAtMs(entry);
+      if (expiresAtMs <= nowMs) {
+        expiredUpis.push(upiId);
+      } else {
+        activeEntries.push({ upiId, expiresAtMs });
+      }
+    }
+
+    // Soft-cap protection: evict oldest-expiring entries if cache exceeds max size
+    const evictedUpis = [];
+    if (activeEntries.length > INVALID_CACHE_MAX_ENTRIES) {
+      activeEntries.sort((a, b) => a.expiresAtMs - b.expiresAtMs);
+      const excessCount = activeEntries.length - INVALID_CACHE_MAX_ENTRIES;
+      for (let i = 0; i < excessCount; i++) {
+        evictedUpis.push(activeEntries[i].upiId);
+      }
+    }
+
+    const keysToDelete = [...expiredUpis, ...evictedUpis];
+    if (!keysToDelete.length) {
+      return { purged: 0, evicted: 0, skipped: false };
+    }
+
+    // Remove immediately from RAM
+    for (const upiId of keysToDelete) {
+      invalidUpiCache.delete(upiId);
+    }
+
+    // Delete in safe batches from Firestore (<= 400 field transforms per update)
+    if (invalidCacheDocRef) {
+      for (let i = 0; i < keysToDelete.length; i += INVALID_PURGE_BATCH_SIZE) {
+        const batchKeys = keysToDelete.slice(i, i + INVALID_PURGE_BATCH_SIZE);
+        const updatePayload = {};
+        for (const upiId of batchKeys) {
+          updatePayload[encodeKey(upiId)] = FieldValue.delete();
+        }
+        try {
+          await invalidCacheDocRef.update(updatePayload);
+        } catch (err) {
+          if (err?.code === 5 || String(err?.message || "").toLowerCase().includes("not_found")) {
+            break;
+          }
+          throw err;
+        }
+      }
+    }
+
+    invalidCacheStats.totalPurged += expiredUpis.length;
+    invalidCacheStats.totalEvicted += evictedUpis.length;
+    invalidCacheStats.lastPurgeCount = keysToDelete.length;
+    invalidCacheStats.lastPurgeAt = new Date().toISOString();
+    invalidCacheStats.lastPurgeReason = reason;
+
+    console.log(
+      `[InvalidCache] Auto-cleanup (${reason}): purged ${expiredUpis.length} expired, evicted ${evictedUpis.length} over-cap. Remaining: ${invalidUpiCache.size}`
+    );
+
+    return { purged: expiredUpis.length, evicted: evictedUpis.length, skipped: false };
+  } catch (err) {
+    console.error(`[InvalidCache] Cleanup error (${reason}):`, err.message);
+    return { purged: 0, evicted: 0, error: err.message };
+  } finally {
+    invalidPurgeRunning = false;
+  }
+}
+
+function startInvalidCachePurgeScheduler() {
+  if (invalidPurgeTimer) return;
+  invalidPurgeTimer = setInterval(() => {
+    purgeExpiredInvalidCache("daily-interval").catch(() => {});
+  }, INVALID_PURGE_INTERVAL_MS);
+  if (typeof invalidPurgeTimer.unref === "function") {
+    invalidPurgeTimer.unref();
+  }
 }
 
 function initFirebase() {
@@ -190,6 +393,7 @@ function initFirebase() {
 
     db = getFirestore();
     cacheDocRef = db.collection(FIRESTORE_COLLECTION).doc(FIRESTORE_DOC_ID);
+    invalidCacheDocRef = db.collection(FIRESTORE_COLLECTION).doc(FIRESTORE_INVALID_DOC_ID);
 
     // Single onSnapshot listener = 1 Firestore read on startup, 0 reads per UPI check
     cacheDocRef.onSnapshot(
@@ -215,8 +419,48 @@ function initFirebase() {
         console.error("[Firebase] Snapshot listener error:", err.message);
       }
     );
+
+    // Dedicated real-time listener for 30-day invalid UPI cache document
+    invalidCacheDocRef.onSnapshot(
+      (docSnap) => {
+        invalidFirestoreConnected = true;
+        if (docSnap.exists) {
+          const data = docSnap.data() || {};
+          const nextInvalidCache = new Map();
+          for (const [safeKey, value] of Object.entries(data)) {
+            if (value && typeof value === "object") {
+              nextInvalidCache.set(decodeKey(safeKey), value);
+            }
+          }
+          invalidUpiCache = nextInvalidCache;
+          console.log(
+            `[Firebase] Invalid-cache snapshot synced. 30-day invalid UPIs in RAM: ${invalidUpiCache.size}`
+          );
+
+          // Automatically purge any expired (>30 days) or over-cap entries after sync
+          const nowMs = Date.now();
+          if (
+            hasExpiredOrOverflowInvalidEntries(nowMs) &&
+            nowMs - lastSnapshotPurgeAttemptAt >= INVALID_SNAPSHOT_PURGE_COOLDOWN_MS
+          ) {
+            lastSnapshotPurgeAttemptAt = nowMs;
+            purgeExpiredInvalidCache("snapshot-sync").catch(() => {});
+          }
+        } else {
+          invalidUpiCache = new Map();
+          console.log(
+            "[Firebase] Invalid-cache snapshot connected. Document will be created on first invalid UPI."
+          );
+        }
+      },
+      (err) => {
+        invalidFirestoreConnected = false;
+        console.error("[Firebase] Invalid-cache snapshot listener error:", err.message);
+      }
+    );
   } catch (err) {
     firestoreConnected = false;
+    invalidFirestoreConnected = false;
     console.error("[Firebase] Initialization failed:", err.message);
   }
 }
@@ -246,7 +490,45 @@ async function removeFromCache(upiId) {
   }
 }
 
+async function saveToInvalidCache(upiId, record) {
+  const compactEntry = buildCompactInvalidEntry(record, Date.now());
+  invalidUpiCache.set(upiId, compactEntry);
+
+  if (invalidCacheDocRef) {
+    try {
+      const safeKey = encodeKey(upiId);
+      await invalidCacheDocRef.set({ [safeKey]: compactEntry }, { merge: true });
+    } catch (err) {
+      console.error(`[Firebase] Failed to persist 30-day invalid UPI ${upiId}:`, err.message);
+    }
+  }
+
+  // Trigger non-blocking eviction sweep if soft cap is exceeded
+  if (invalidUpiCache.size > INVALID_CACHE_MAX_ENTRIES) {
+    purgeExpiredInvalidCache("capacity-eviction").catch(() => {});
+  }
+
+  return compactEntry;
+}
+
+async function removeFromInvalidCache(upiId) {
+  const existed = invalidUpiCache.delete(upiId);
+  if (!invalidCacheDocRef) return existed;
+
+  try {
+    const safeKey = encodeKey(upiId);
+    await invalidCacheDocRef.update({ [safeKey]: FieldValue.delete() });
+    console.log(`[Firebase] Removed ${upiId} from 30-day invalid cache`);
+  } catch (err) {
+    if (err?.code !== 5 && !String(err?.message || "").toLowerCase().includes("not_found")) {
+      console.warn(`[Firebase] Failed to remove ${upiId} from invalid cache:`, err.message);
+    }
+  }
+  return existed;
+}
+
 initFirebase();
+startInvalidCachePurgeScheduler();
 
 // -------------------- BANK & LOGO MAPPER --------------------
 const DEFAULT_LOGO =
@@ -784,6 +1066,24 @@ async function processUpiVerification(normalizedUpi) {
     console.warn(`[Cache] Ignoring invalid/poisoned cached entry for ${normalizedUpi}. Re-verifying...`);
   }
 
+  // 1b. Check 30-Day Invalid UPI RAM Cache (0 IMB calls, 0 Gemini calls, 0 Firestore reads before 30 days)
+  let hadExpiredInvalidEntry = false;
+  if (invalidUpiCache.has(normalizedUpi)) {
+    const cachedInvalid = invalidUpiCache.get(normalizedUpi);
+    if (isInvalidEntryActive(cachedInvalid, Date.now())) {
+      invalidCacheStats.cacheHits += 1;
+      return {
+        ...reconstructInvalidRecord(normalizedUpi, cachedInvalid),
+        cached: true,
+      };
+    }
+    hadExpiredInvalidEntry = true;
+    invalidCacheStats.expiredRevalidations += 1;
+    console.log(
+      `[InvalidCache] 30-day TTL passed for ${normalizedUpi}. Running fresh live IMB verification...`
+    );
+  }
+
   // 2. Call IMB Production API
   const imbResponse = await verifyWithIMB(normalizedUpi);
   console.log(`[IMB Raw Response] ${normalizedUpi}:`, JSON.stringify(imbResponse));
@@ -820,11 +1120,19 @@ async function processUpiVerification(normalizedUpi) {
     verified_at: new Date().toISOString(),
   };
 
-  // 4. Persist to single Firestore document (only valid/verified accounts to keep doc clean)
+  // 4. Persist to single Firestore document (verified -> records, invalid -> 30-day invalid_records)
   if (accountExists) {
     await saveToCache(normalizedUpi, record);
-  } else if (upiCache.has(normalizedUpi)) {
-    await removeFromCache(normalizedUpi);
+    if (hadExpiredInvalidEntry || invalidUpiCache.has(normalizedUpi)) {
+      await removeFromInvalidCache(normalizedUpi);
+      invalidCacheStats.promotedToValid += 1;
+    }
+  } else {
+    if (upiCache.has(normalizedUpi)) {
+      await removeFromCache(normalizedUpi);
+    }
+    const savedInvalid = await saveToInvalidCache(normalizedUpi, record);
+    record.cache_expires_at = new Date(savedInvalid.expires_at).toISOString();
   }
 
   return { ...record, cached: false };
@@ -923,6 +1231,11 @@ app.get("/ping", (req, res) => {
     ok: true,
     uptime_seconds: Math.floor((Date.now() - SERVER_START_TIME) / 1000),
     cached_upis: upiCache.size,
+    cached_invalid_upis: invalidUpiCache.size,
+    invalid_cache_ttl_days: INVALID_CACHE_TTL_DAYS,
+    invalid_cache_hits: invalidCacheStats.cacheHits,
+    invalid_cache_total_purged: invalidCacheStats.totalPurged,
+    invalid_cache_last_purge_at: invalidCacheStats.lastPurgeAt,
     imb_proxy_enabled: imbProxyStats.enabled,
     imb_proxy_ip: imbProxyStats.exitIp,
   });
@@ -946,6 +1259,13 @@ app.get("/", (req, res) => {
   const activeCooldowns = Array.from(keyCooldowns.values()).filter((t) => t > Date.now()).length;
   const proxyLatencyStr =
     imbProxyStats.lastLatencyMs !== null ? `${imbProxyStats.lastLatencyMs}ms` : "Idle";
+  const lastPurgeStr = invalidCacheStats.lastPurgeAt
+    ? new Date(invalidCacheStats.lastPurgeAt).toLocaleDateString("en-IN", {
+        timeZone: "Asia/Kolkata",
+        day: "numeric",
+        month: "short",
+      })
+    : "Clean";
 
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -1060,6 +1380,14 @@ app.get("/", (req, res) => {
         <div class="value">${upiCache.size}</div>
       </div>
       <div class="stat">
+        <div class="label">Invalid Cache (${INVALID_CACHE_TTL_DAYS}d)</div>
+        <div class="value">${invalidUpiCache.size} (${invalidCacheStats.cacheHits} hits)</div>
+      </div>
+      <div class="stat">
+        <div class="label">30d Auto-Purge</div>
+        <div class="value ${invalidFirestoreConnected ? "ok" : "warn"}">${lastPurgeStr} (${invalidCacheStats.totalPurged})</div>
+      </div>
+      <div class="stat">
         <div class="label">Gemini Key Pool</div>
         <div class="value">${GEMINI_KEYS.length} Keys (Ptr #${GEMINI_KEYS.length ? geminiPointer + 1 : 0})</div>
       </div>
@@ -1095,6 +1423,10 @@ const server = app.listen(PORT, () => {
 // Cleanly close proxy pool sockets when Render spins down or redeploys
 function shutdownGracefully(signal) {
   console.log(`[Server] Received ${signal}. Closing server and proxy pool...`);
+  if (invalidPurgeTimer) {
+    clearInterval(invalidPurgeTimer);
+    invalidPurgeTimer = null;
+  }
   server.close(async () => {
     if (imbProxyAgent) {
       try {
