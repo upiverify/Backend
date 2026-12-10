@@ -3,7 +3,7 @@ const express = require("express");
 const cors = require("cors");
 const admin = require("firebase-admin");
 const { initializeApp, getApps, cert } = require("firebase-admin/app");
-const { getFirestore } = require("firebase-admin/firestore");
+const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const { ProxyAgent, fetch: undiciFetch } = require("undici");
 
 const app = express();
@@ -233,6 +233,19 @@ async function saveToCache(upiId, record) {
   }
 }
 
+async function removeFromCache(upiId) {
+  upiCache.delete(upiId);
+  if (!cacheDocRef) return;
+
+  try {
+    const safeKey = encodeKey(upiId);
+    await cacheDocRef.update({ [safeKey]: FieldValue.delete() });
+    console.log(`[Firebase] Purged invalid cached record for ${upiId}`);
+  } catch (err) {
+    console.warn(`[Firebase] Failed to purge ${upiId}:`, err.message);
+  }
+}
+
 initFirebase();
 
 // -------------------- BANK & LOGO MAPPER --------------------
@@ -332,6 +345,187 @@ function resolveBankDetails(upiId) {
   };
 }
 
+// -------------------- STRICT IMB VERIFICATION HELPERS --------------------
+const INVALID_HOLDER_NAMES = new Set([
+  "",
+  "n/a",
+  "na",
+  "null",
+  "none",
+  "nil",
+  "-",
+  "--",
+  "---",
+  "unknown",
+  "not found",
+  "invalid",
+  "invalid upi",
+  "invalid vpa",
+  "failed",
+  "failure",
+  "error",
+  "false",
+  "undefined",
+  "no record",
+  "not available",
+  "unverified",
+  "does not exist",
+]);
+
+const IMB_FAILURE_STATUSES = new Set([
+  "failed",
+  "failure",
+  "invalid",
+  "not_found",
+  "not found",
+  "inactive",
+  "error",
+  "rejected",
+  "declined",
+  "false",
+  "no_record",
+  "unverified",
+]);
+
+function hasValidHolderName(name, upiId = "") {
+  const cleaned = String(name || "").trim();
+  if (!cleaned) return false;
+  const lower = cleaned.toLowerCase();
+  if (INVALID_HOLDER_NAMES.has(lower)) return false;
+  if (upiId && lower === String(upiId).trim().toLowerCase()) return false;
+  return true;
+}
+
+function isValidCachedRecord(record) {
+  if (!record || typeof record !== "object") return false;
+  return (
+    record.account_exists === true &&
+    record.status === "verified" &&
+    hasValidHolderName(record.account_name, record.upi_id)
+  );
+}
+
+function isImbNotFoundResponse(response, result) {
+  if (!result || typeof result !== "object") return false;
+  const data = result.data && typeof result.data === "object" ? result.data : null;
+
+  // Explicit account_exists === false / "false" inside data
+  if (data && data.account_exists !== undefined && data.account_exists !== null) {
+    const raw = String(data.account_exists).trim().toLowerCase();
+    if (
+      data.account_exists === false ||
+      data.account_exists === 0 ||
+      raw === "false" ||
+      raw === "no" ||
+      raw === "0"
+    ) {
+      return true;
+    }
+  }
+
+  // Never treat auth/billing/rate-limit/server outages as "not found"
+  if ([401, 402, 403, 407, 429, 500, 502, 503, 504].includes(response.status)) {
+    return false;
+  }
+
+  const combinedText = [
+    result.message,
+    result.error,
+    result.status,
+    data?.status,
+    data?.note,
+    data?.message,
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+
+  if (
+    /unauthoriz|secret|client|whitelist|ip |balance|credit|wallet|quota|limit|timeout|server error|internal error|maintenance/.test(
+      combinedText
+    )
+  ) {
+    return false;
+  }
+
+  return (
+    response.status === 404 ||
+    result.response_code === 404 ||
+    /not found|does not exist|doesn't exist|invalid upi|invalid vpa|no record|vpa not|upi not|account not|inactive upi|invalid beneficiary/.test(
+      combinedText
+    )
+  );
+}
+
+function buildImbNotFoundPayload(result, upiId) {
+  const existingData = result && result.data && typeof result.data === "object" ? result.data : {};
+  return {
+    ...(result && typeof result === "object" ? result : {}),
+    data: {
+      ...existingData,
+      upi_id: existingData.upi_id || upiId,
+      account_exists: false,
+      holder_name: "",
+      status: existingData.status || (result && result.status) || "not_found",
+      note: existingData.note || (result && result.message) || "UPI ID not found",
+    },
+  };
+}
+
+function evaluateImbVerification(imbResponse, imbData, normalizedUpi) {
+  const rawExists =
+    imbData.account_exists !== undefined
+      ? imbData.account_exists
+      : imbData.valid !== undefined
+      ? imbData.valid
+      : imbData.is_valid !== undefined
+      ? imbData.is_valid
+      : imbData.exists;
+
+  const rawExistsStr = String(rawExists ?? "").trim().toLowerCase();
+  const isExplicitlyFalse =
+    rawExists === false ||
+    rawExists === 0 ||
+    rawExistsStr === "false" ||
+    rawExistsStr === "no" ||
+    rawExistsStr === "0";
+  const isExplicitlyTrue =
+    !isExplicitlyFalse &&
+    (rawExists === true ||
+      rawExists === 1 ||
+      rawExistsStr === "true" ||
+      rawExistsStr === "yes" ||
+      rawExistsStr === "1");
+
+  const accountName = String(
+    imbData.holder_name ||
+      imbData.name ||
+      imbData.account_name ||
+      imbData.customer_name ||
+      imbData.payee_name ||
+      ""
+  ).trim();
+
+  const dataStatus = String(imbData.status || "").trim().toLowerCase();
+  const respStatus = String(imbResponse?.status || "").trim().toLowerCase();
+  const noteText = String(imbData.note || imbResponse?.message || "").trim().toLowerCase();
+
+  const hasFailureStatus =
+    IMB_FAILURE_STATUSES.has(dataStatus) ||
+    IMB_FAILURE_STATUSES.has(respStatus) ||
+    /not found|does not exist|doesn't exist|invalid upi|invalid vpa|no record|inactive/.test(
+      noteText
+    );
+
+  const validName = hasValidHolderName(accountName, normalizedUpi);
+  const accountExists = Boolean(isExplicitlyTrue && validName && !hasFailureStatus);
+
+  return {
+    accountExists,
+    accountName: accountExists ? accountName : "",
+  };
+}
+
 // -------------------- GEMINI 3.5 FLASH-LITE ROUND-ROBIN --------------------
 let geminiPointer = 0;
 const keyCooldowns = new Map(); // index -> timestamp until available
@@ -356,7 +550,10 @@ async function generateAiInsight({ upiId, accountName, bankName, accountExists }
   const prompt = [
     "You are a concise Indian UPI payment verification assistant.",
     "Return ONLY valid JSON with keys: badge (max 3 words), risk_level (low|medium|high), summary (1 short sentence under 18 words).",
-    `Data: upi_id=${upiId}, account_name=${accountName || "N/A"}, bank_name=${bankName}, account_exists=${accountExists}.`,
+    accountExists
+      ? "The UPI account is VERIFIED and ACTIVE. Summarize the verified holder name and bank clearly."
+      : "CRITICAL: account_exists is FALSE. This UPI ID does NOT exist or is inactive. You MUST set badge to 'Unverified UPI', risk_level to 'high', and warn NOT to send money. NEVER state that it is verified or active.",
+    `Data: upi_id=${upiId}, account_name=${accountExists ? accountName || "N/A" : "N/A"}, bank_name=${bankName}, account_exists=${accountExists}.`,
   ].join("\n");
 
   for (let attempt = 0; attempt < totalKeys; attempt++) {
@@ -405,6 +602,25 @@ async function generateAiInsight({ upiId, accountName, bankName, accountExists }
       if (!rawText) continue;
 
       const parsed = JSON.parse(rawText);
+
+      // Hard guardrail: NEVER allow AI to mark a non-existent UPI ID as verified/low-risk
+      if (!accountExists) {
+        const rawSummary = String(parsed.summary || "").trim();
+        const looksFalselyVerified =
+          !rawSummary ||
+          (/\b(verified|active|valid|registered|legitimate|safe to pay)\b/i.test(rawSummary) &&
+            !/\b(not|unverified|no|invalid|inactive|cannot|could not|do not|don't)\b/i.test(
+              rawSummary
+            ));
+
+        return {
+          badge: "Unverified UPI",
+          risk_level: "high",
+          summary: looksFalselyVerified ? fallbackAi.summary : rawSummary,
+          model_used: GEMINI_MODEL,
+        };
+      }
+
       return {
         badge: parsed.badge || fallbackAi.badge,
         risk_level: parsed.risk_level || fallbackAi.risk_level,
@@ -459,6 +675,13 @@ async function verifyWithIMBProxied(upiId) {
         result.data;
 
       if (!isSuccess) {
+        if (isImbNotFoundResponse(response, result)) {
+          imbProxyStats.succeeded += 1;
+          imbProxyStats.lastLatencyMs = Date.now() - startedAt;
+          imbProxyStats.lastError = null;
+          return buildImbNotFoundPayload(result, upiId);
+        }
+
         const apiErr = new Error(result.message || `IMB error HTTP ${response.status}`);
         apiErr.isImbApplicationError = true;
         throw apiErr;
@@ -535,6 +758,9 @@ async function verifyWithIMB(upiId) {
       result.data;
 
     if (!isSuccess) {
+      if (isImbNotFoundResponse(response, result)) {
+        return buildImbNotFoundPayload(result, upiId);
+      }
       throw new Error(result.message || `IMB error HTTP ${response.status}`);
     }
 
@@ -549,18 +775,26 @@ const UPI_REGEX = /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z]{2,64}$/;
 const UPI_ALPHANUM_HANDLE_REGEX = /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z0-9]{2,64}$/;
 
 async function processUpiVerification(normalizedUpi) {
-  // 1. Check RAM Cache (backed by Firestore onSnapshot)
+  // 1. Check RAM Cache (backed by Firestore onSnapshot) — ignore poisoned/invalid entries
   if (upiCache.has(normalizedUpi)) {
-    return { ...upiCache.get(normalizedUpi), cached: true };
+    const cachedRecord = upiCache.get(normalizedUpi);
+    if (isValidCachedRecord(cachedRecord)) {
+      return { ...cachedRecord, cached: true };
+    }
+    console.warn(`[Cache] Ignoring invalid/poisoned cached entry for ${normalizedUpi}. Re-verifying...`);
   }
 
   // 2. Call IMB Production API
   const imbResponse = await verifyWithIMB(normalizedUpi);
+  console.log(`[IMB Raw Response] ${normalizedUpi}:`, JSON.stringify(imbResponse));
   const imbData = imbResponse.data || {};
   const bankInfo = resolveBankDetails(normalizedUpi);
 
-  const accountExists = Boolean(imbData.account_exists);
-  const accountName = (imbData.holder_name || "").trim();
+  const { accountExists, accountName } = evaluateImbVerification(
+    imbResponse,
+    imbData,
+    normalizedUpi
+  );
 
   // 3. Call Gemini 3.5 Flash-Lite (Round-Robin + Failover)
   const ai = await generateAiInsight({
@@ -589,6 +823,8 @@ async function processUpiVerification(normalizedUpi) {
   // 4. Persist to single Firestore document (only valid/verified accounts to keep doc clean)
   if (accountExists) {
     await saveToCache(normalizedUpi, record);
+  } else if (upiCache.has(normalizedUpi)) {
+    await removeFromCache(normalizedUpi);
   }
 
   return { ...record, cached: false };
